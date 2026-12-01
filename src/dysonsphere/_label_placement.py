@@ -31,6 +31,63 @@ class _BoxObstacle:
 
 
 _GeometryObstacle = _CircleObstacle | _SegmentObstacle | _BoxObstacle
+_CIRCLE_BATCH_SIZE = 1024
+
+
+@dataclass(frozen=True)
+class _ConnectorCircles:
+    """Circle arrays for connectors from a single anchor, excluding the anchor itself."""
+
+    centers: NDArray[np.float64]
+    radii: NDArray[np.float64]
+
+    @classmethod
+    def from_obstacles(cls, circles: list[_CircleObstacle], anchor: tuple[float, float]) -> _ConnectorCircles:
+        others = [circle for circle in circles if not math.dist(circle.center, anchor) < 1e-9]
+        return cls(
+            np.asarray([circle.center for circle in others], dtype=float).reshape(-1, 2),
+            np.asarray([circle.radius for circle in others], dtype=float),
+        )
+
+    def blocks_nearest(self, start: np.ndarray, vec: np.ndarray, length2: float, half_stroke: float) -> bool:
+        low, high = np.minimum(vec, 0), np.maximum(vec, 0)
+        for i in range(0, len(self.radii), _CIRCLE_BATCH_SIZE):
+            batch = slice(i, i + _CIRCLE_BATCH_SIZE)
+            relative = self.centers[batch] - start
+            radii = self.radii[batch] + half_stroke
+            # Each projected component is within [low, high]. Even after squaring and rounding,
+            # the largest component of this box distance is a lower bound for the full norm.
+            delta = np.abs(relative - np.clip(relative, low, high)).max(axis=1)
+            possible = np.sqrt(delta * delta) < radii
+            # Keep the original scalar dot and norm for possible hits: batched dot products can
+            # round differently at tangency.
+            for offset, radius in zip(relative[possible], radii[possible], strict=True):
+                fraction = float(np.clip(offset @ vec / length2, 0, 1)) if length2 else 0.0
+                if np.linalg.norm(offset - fraction * vec) < radius:
+                    return True
+        return False
+
+    def attachment_hits(
+        self, starts: np.ndarray, vec: np.ndarray, length2: np.ndarray, active: np.ndarray, half_stroke: float
+    ) -> np.ndarray:
+        hits = np.zeros(len(starts), dtype=int)
+        # Bound the attachment x circle arrays even if all circles are near the connector.
+        for i in range(0, len(self.radii), _CIRCLE_BATCH_SIZE):
+            batch = slice(i, i + _CIRCLE_BATCH_SIZE)
+            centers = self.centers[batch]
+            relative = centers[None, :, :] - starts[:, None, :]
+            fraction = np.divide(
+                np.sum(relative * vec[:, None, :], axis=2),
+                length2[:, None],
+                out=np.zeros(relative.shape[:2]),
+                where=length2[:, None] > 0,
+            )
+            # Keep the original addition and subtraction order, which differs from the nearest check.
+            nearest = starts[:, None, :] + np.clip(fraction, 0, 1)[:, :, None] * vec[:, None, :]
+            distances = np.linalg.norm(centers[None, :, :] - nearest, axis=2)
+            hits += ((distances < self.radii[batch] + half_stroke) & active[:, None]).sum(axis=1)
+        return hits
+
 
 # ASCII advances (U+0020 through U+007E) in thousandths of an em, measured from Helvetica Neue
 # Regular. Literal metrics keep the default-font estimate portable, including in Pyodide. Other
@@ -211,7 +268,7 @@ def _shortened_segment(
     stroke_width: float = 0.25,
     obstacles: list[tuple[float, float]] | NDArray[np.float64] | None = None,
     point_radius: float = 0.0,
-    circle_obstacles: list[_CircleObstacle] | None = None,
+    circle_obstacles: list[_CircleObstacle] | _ConnectorCircles | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float]] | None:
     """Choose a short straight connector among sampled visible boundary attachments."""
     cx, cy = center
@@ -264,23 +321,19 @@ def _shortened_segment(
         points = np.unique(points, axis=0)
     points = points[np.linalg.norm(points - anchor, axis=1) > 1e-9]
     nearest_line = shorten(nearest)
-    circles = circle_obstacles or []
-    if nearest_line is None or (not len(points) and not circles):
+    if nearest_line is None or (not len(points) and not circle_obstacles):
         return nearest_line
+    circles = (
+        circle_obstacles
+        if circle_obstacles is None or isinstance(circle_obstacles, _ConnectorCircles)
+        else _ConnectorCircles.from_obstacles(circle_obstacles, anchor)
+    )
     start, finish = np.asarray(nearest_line)
     vec = finish - start
     length2 = float(vec @ vec)
     t = np.clip((points - start) @ vec / length2, 0, 1) if length2 else np.zeros(len(points))
     clear = np.all(np.linalg.norm(points - start - t[:, None] * vec, axis=1) >= point_radius + stroke_width / 2)
-    for circle in circles:
-        if math.dist(circle.center, anchor) < 1e-9:
-            continue
-        relative = np.asarray(circle.center) - start
-        fraction = float(np.clip(relative @ vec / length2, 0, 1)) if length2 else 0.0
-        if np.linalg.norm(relative - fraction * vec) < circle.radius + stroke_width / 2:
-            clear = False
-            break
-    if clear:
+    if clear and (circles is None or not circles.blocks_nearest(start, vec, length2, stroke_width / 2)):
         # Keep the nearest attachment point unless an obstacle blocks the connector.
         return nearest_line
     lines = [shorten(end) for end in attachments]
@@ -300,20 +353,8 @@ def _shortened_segment(
     hits = (
         (np.linalg.norm(points[None, :, :] - nearest, axis=2) < point_radius + stroke_width / 2) & active[:, None]
     ).sum(axis=1)
-    for circle in circles:
-        if math.dist(circle.center, anchor) < 1e-9:
-            continue
-        relative = np.asarray(circle.center)[None, :] - starts
-        fraction = np.divide(
-            np.sum(relative * vec, axis=1),
-            length2,
-            out=np.zeros(len(lines)),
-            where=length2 > 0,
-        )
-        nearest_circle = starts + np.clip(fraction, 0, 1)[:, None] * vec
-        hits += active & (
-            np.linalg.norm(np.asarray(circle.center) - nearest_circle, axis=1) < circle.radius + stroke_width / 2
-        )
+    if circles is not None:
+        hits += circles.attachment_hits(starts, vec, length2, active, stroke_width / 2)
     pick = int(np.lexsort((length2, hits))[0])
     return lines[pick]
 
@@ -409,9 +450,12 @@ def _repel_labels(
 
     def segments(k: int, centers: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         lines = []
+        circles = None
         for c in centers:
             key = (k, float(c[0]), float(c[1]))
             if key not in segment_cache:
+                if circles is None and connector_values[k] and connector_circle_obstacles:
+                    circles = _ConnectorCircles.from_obstacles(connector_circle_obstacles, tuple(a[k]))
                 segment_cache[key] = (
                     _shortened_segment(
                         tuple(a[k]),
@@ -422,7 +466,7 @@ def _repel_labels(
                         stroke_width=float(stroke_values[k]),
                         obstacles=obs,
                         point_radius=float(point_radius_values[k]),
-                        circle_obstacles=connector_circle_obstacles,
+                        circle_obstacles=circles,
                     )
                     if connector_values[k]
                     else None
