@@ -58,6 +58,37 @@ class TestRepelLabelsObstacles:
         assert nearest[1] == (10.0, 5.0)
         assert segment[1] != nearest[1]
 
+    @pytest.mark.parametrize("x, end_y", [(0.0, 2.5), (math.nextafter(1e-9, 0.0), 2.5), (1e-9, 0.0)])
+    def test_circle_anchor_exclusion_is_strict(self, x, end_y):
+        segment = _shortened_segment(
+            (0.0, 0.0),
+            (15.0, 2.5),
+            (10.0, 10.0),
+            0.0,
+            0.0,
+            circle_obstacles=[_CircleObstacle((x, 0.0), 20.0)],
+        )
+        assert segment == ((0.0, 0.0), (10.0, end_y))
+
+    @pytest.mark.parametrize(
+        "y, radius, end_y", [(6.0, 0.875, 5.0), (math.nextafter(6.0, 0.0), 0.875, 2.5), (12.0, 7.0, 2.5)]
+    )
+    def test_nearest_connector_uses_strict_circle_radius_plus_half_stroke(self, y, radius, end_y):
+        segment = _shortened_segment(
+            (0.0, 5.0), (15.0, 5.0), (10.0, 10.0), 0.0, 0.0, circle_obstacles=[_CircleObstacle((5.0, y), radius)]
+        )
+        assert segment == ((0.0, 5.0), (10.0, end_y))
+
+    @pytest.mark.parametrize("y, end_y", [(1.5, 2.5), (math.nextafter(1.5, math.inf), 7.5)])
+    def test_fallback_circle_hits_across_batches_preserve_strict_boundary_and_tie_order(self, y, end_y):
+        # The first circle blocks the nearest line, leaving two slides of equal length. A circle
+        # in a later batch either touches the first slide or blocks it, depending on y.
+        circles = [_CircleObstacle((5.0, 5.0), 1.0)]
+        circles.extend([_CircleObstacle((50.0, 50.0), 2.0)] * 1024)
+        circles.append(_CircleObstacle((10.0, y), 0.875))
+        segment = _shortened_segment((0.0, 5.0), (15.0, 5.0), (10.0, 10.0), 0.0, 0.0, circle_obstacles=circles)
+        assert segment == ((0.0, 5.0), (10.0, end_y))
+
     def test_connector_circle_penalty_can_relocate_candidate(self):
         args = ([(20.0, 50.0)], [(24.0, 10.0)])
         plain = _repel_labels(
