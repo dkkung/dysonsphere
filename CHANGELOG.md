@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.1.1] - 2026-12-03
+
+### Bug fixes
+
+- Saving dense scatter plots with `ds.labels()` is faster. Label positions and connector endpoints are unchanged.
+
 ## [4.1.0] - 2026-10-25
 
 ### New features
